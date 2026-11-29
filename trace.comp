@@ -1,0 +1,361 @@
+#version 460
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_nonuniform_qualifier : require
+
+// Geometry is stored per model: each model has its own bottom-level acceleration
+// structure (BLAS) in MODEL-LOCAL space, and the top-level acceleration structure
+// (TLAS) contains one instance per model instance with a model-to-world transform.
+// `instanceCustomIndex` is the instance id; `instanceModel[]` maps it to the
+// model, and `instanceTransform[]` provides the model-to-world transform used to
+// bring the interpolated local hit point and normal into world space for shading.
+//
+// The per-model buffers (positions/normals/uvs/indices/triMats) are concatenated
+// into global buffers; `modelInfo[]` holds each model's vertex/index/triangle
+// offsets so a (model, local primitive) pair maps to the global arrays.
+
+layout(binding = 0, set = 0, std430) buffer OutBuffer { uint outData[]; };
+layout(binding = 1, set = 0) uniform accelerationStructureEXT topLevelAS;
+
+layout(binding = 2, set = 0) uniform Params {
+    vec4 eye;
+    vec4 forward;
+    vec4 right;
+    vec4 up;
+    vec4 halfExtents;   // x = halfW, y = halfH
+    vec4 lightDir;
+    vec4 bgColor;
+    vec4 sunColor;
+    vec4 ambientColor;
+    vec4 misc;          // x = sunSize, y = gamma, z = diffuseStrength, w = spp
+    ivec4 params;       // x = width, y = height, z = shadowSamples, w = maxSteps
+} u;
+
+layout(binding = 3, set = 0, std430) readonly buffer Normals { float normals[]; };
+layout(binding = 4, set = 0, std430) readonly buffer UVs { float uvs[]; };
+
+// One extensible material. diffuse_tex1 / diffuse_tex2 are bindless texture
+// slots (x = texture index, w = mode: 0 none / 1 opaque / 2 alpha cutout); the
+// color fields hold each layer's diffuse rgb + opacity. A normal material only
+// uses slot 1; a collapsed coplanar overlay fills slot 2 as well. New fields
+// (emissive, transmission, etc.) are appended at the end and mirrored in the
+// C++ Material struct.
+struct Material {
+    ivec4 diffuse_tex1;
+    ivec4 diffuse_tex2;
+    vec4  diffuse_color1;
+    vec4  diffuse_color2;
+};
+
+layout(binding = 5, set = 0, std430) readonly buffer Materials { Material mats[]; };
+layout(binding = 6, set = 0, std430) readonly buffer TriMaterials { uint triMats[]; };
+layout(binding = 7, set = 0) uniform sampler2D textures[256];
+layout(binding = 8, set = 0, std430) readonly buffer Indices { uint indices[]; };
+layout(binding = 9, set = 0, std430) readonly buffer Positions { float positions[]; };
+
+// Per-model offsets: x = vertex offset, y = index offset (in uint elements),
+// z = triangle offset (into triMats), w = material offset (into mats).
+layout(binding = 10, set = 0, std430) readonly buffer ModelInfo { uvec4 modelInfo[]; };
+
+// instanceCustomIndex -> model id.
+layout(binding = 11, set = 0, std430) readonly buffer InstanceModel { uint instanceModel[]; };
+// instanceCustomIndex -> model-to-world transform (column-major mat4).
+layout(binding = 12, set = 0, std430) readonly buffer InstanceTransform { mat4 instanceTransform[]; };
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// Deterministic integer hash + [0,1) generator for shadow-ray directions.
+uint hashUint(uint seed)
+{
+    seed ^= seed >> 16u; seed *= 2246822519u; seed ^= seed >> 13u; seed *= 3266489917u; seed ^= seed >> 16u;
+    return seed;
+}
+float rand01(uint seed)
+{
+    return float(hashUint(seed) >> 8u) * (1.0f / 16777216.0f);
+}
+
+// Local-space triangle vertex indices for (model, local triangle).
+uvec3 triIndices(uint model, uint localTri)
+{
+    uint base = modelInfo[model].y + localTri * 3u;
+    return uvec3(indices[base], indices[base + 1u], indices[base + 2u]);
+}
+
+// Interpolated local UV of a hit triangle at the given barycentric coordinates.
+vec2 triUV(uint model, uint localTri, vec2 bary)
+{
+    uvec3 li = triIndices(model, localTri);
+    uint v0 = modelInfo[model].x + li.x;
+    uint v1 = modelInfo[model].x + li.y;
+    uint v2 = modelInfo[model].x + li.z;
+    float w = 1.0f - bary.x - bary.y;
+    return w * vec2(uvs[v0 * 2u], uvs[v0 * 2u + 1u])
+         + bary.x * vec2(uvs[v1 * 2u], uvs[v1 * 2u + 1u])
+         + bary.y * vec2(uvs[v2 * 2u], uvs[v2 * 2u + 1u]);
+}
+
+// Interpolated local normal at the hit (un-normalized for the blend weight).
+vec3 triNormalLocal(uint model, uint localTri, vec2 bary)
+{
+    uvec3 li = triIndices(model, localTri);
+    uint v0 = modelInfo[model].x + li.x;
+    uint v1 = modelInfo[model].x + li.y;
+    uint v2 = modelInfo[model].x + li.z;
+    float w = 1.0f - bary.x - bary.y;
+    vec3 n0 = vec3(normals[v0 * 3u], normals[v0 * 3u + 1u], normals[v0 * 3u + 2u]);
+    vec3 n1 = vec3(normals[v1 * 3u], normals[v1 * 3u + 1u], normals[v1 * 3u + 2u]);
+    vec3 n2 = vec3(normals[v2 * 3u], normals[v2 * 3u + 1u], normals[v2 * 3u + 2u]);
+    return w * n0 + bary.x * n1 + bary.y * n2;
+}
+
+// One material layer: tinted albedo and combined (material * texture) alpha.
+struct Layer { vec3 albedo; float alpha; };
+
+// A material has a second layer when its second texture or color is present.
+bool isBlend(Material m)
+{
+    return m.diffuse_tex2.w != 0 || m.diffuse_color2.w > 0.0f;
+}
+
+// Samples one material layer (0 = primary, 1 = secondary) at the given UV.
+Layer sampleLayer(Material m, int layer, vec2 uv)
+{
+    ivec4 ti = (layer == 0) ? m.diffuse_tex1 : m.diffuse_tex2;
+    vec4  alb = (layer == 0) ? m.diffuse_color1 : m.diffuse_color2;
+
+    Layer L;
+    L.albedo = alb.xyz;
+    L.alpha = alb.w;
+    if (ti.w != 0)
+    {
+        vec4 texel = texture(textures[nonuniformEXT(ti.x)], uv);
+        L.albedo *= texel.xyz;
+        if (ti.w == 2) L.alpha *= texel.w;   // cutout: texture alpha drives opacity
+    }
+    return L;
+}
+
+// Shadow ray transmittance: the tinted light reaching past a surface chain.
+// (1,1,1) = lit, (0,0,0) = occluded, tinted = passed through a blended surface.
+vec3 shadowTransmittance(vec3 O, vec3 D, int maxSteps)
+{
+    vec3 T = vec3(1.0f);
+    float tmin = 1e-4f;
+    for (int step = 0; step < maxSteps; step++)
+    {
+        rayQueryEXT rq;
+        rayQueryInitializeEXT(rq, topLevelAS, gl_RayFlagsOpaqueEXT, 0xff, O, tmin, D, 1e30f);
+        while (rayQueryProceedEXT(rq)) {}
+        if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) return T;
+
+        float hitT = rayQueryGetIntersectionTEXT(rq, true);
+        uint localTri = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
+        vec2 bary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
+        int instanceId = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
+        uint model = instanceModel[instanceId];
+
+        int matIdx = int(modelInfo[model].w) + int(triMats[modelInfo[model].z + localTri]);
+        Material mat = mats[matIdx];
+        vec2 uv = triUV(model, localTri, bary);
+
+        vec3 tint;
+        float alpha;
+        if (isBlend(mat))
+        {
+            // Blend material: the collapsed coplanar overlay is composited
+            // over the base layer here.
+            Layer base = sampleLayer(mat, 0, uv);
+            Layer over = sampleLayer(mat, 1, uv);
+            float a0 = over.alpha;
+            alpha = a0 + base.alpha * (1.0f - a0);
+            vec3 premul = over.albedo * a0 + base.albedo * (base.alpha * (1.0f - a0));
+            tint = (alpha > 1e-6f) ? (premul / alpha) : premul;
+        }
+        else
+        {
+            tint = mat.diffuse_color1.xyz;
+            alpha = mat.diffuse_color1.w;
+            ivec4 ti = mat.diffuse_tex1;
+            if (ti.w != 0 && (ti.w == 2 || alpha < 0.95f))
+            {
+                vec4 texel = texture(textures[nonuniformEXT(ti.x)], uv);
+                tint *= texel.xyz;
+                if (ti.w == 2) alpha *= texel.w;
+            }
+        }
+
+        if (alpha < 1e-3f)
+        {
+            tmin = hitT + 1e-4f;
+            continue;
+        }
+        if (alpha < 0.95f)
+        {
+            vec3 fadeTint = vec3(1.0f) * (1.0f - alpha) + tint * alpha;
+            T *= fadeTint * (1.0f - alpha);
+            if (max(T.x, max(T.y, T.z)) < 1e-4f) return vec3(0.0f);
+            tmin = hitT + 1e-4f;
+            continue;
+        }
+        return vec3(0.0f);
+    }
+    return vec3(0.0f);
+}
+
+// Traces one primary ray and returns its linear color (no gamma). rotSeed is
+// the shadow-ray rotation seed; varying it per sample decorrelates the soft
+// shadow noise so higher spp converges.
+vec3 traceRay(vec3 D, uint rotSeed)
+{
+    vec3 O = u.eye.xyz;
+
+    vec3 toLight = normalize(-u.lightDir.xyz);
+    vec3 upAxis = vec3(0.0f, 1.0f, 0.0f);
+    if (abs(dot(upAxis, toLight)) > 0.9f) upAxis = vec3(1.0f, 0.0f, 0.0f);
+    vec3 lightRight = normalize(cross(toLight, upAxis));
+    vec3 lightUp = normalize(cross(lightRight, toLight));
+
+    float cosSun = cos(u.misc.x);
+    int maxSteps = max(1, u.params.w);
+    int shadowSamples = max(1, u.params.z);
+
+    vec3 result = vec3(0.0f);
+    float remaining = 1.0f;
+    float tmin = 1e-3f;
+
+    for (int step = 0; step < maxSteps; step++)
+    {
+        rayQueryEXT rq;
+        rayQueryInitializeEXT(rq, topLevelAS, gl_RayFlagsOpaqueEXT, 0xff, O, tmin, D, 1e30f);
+        while (rayQueryProceedEXT(rq)) {}
+        if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) break;
+
+        uint localTri = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
+        vec2 bary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
+        int instanceId = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
+        uint model = instanceModel[instanceId];
+        mat4 xform = instanceTransform[instanceId];
+
+        // The hit distance comes straight from the ray query: t is in the
+        // ray's world space, so for a normalized direction it is the world
+        // distance (the instance transform does not change the t parameter).
+        // The local normal is transformed into world space by the instance's
+        // rotation part (exact for rigid transforms).
+        vec3 nLocal = normalize(triNormalLocal(model, localTri, bary));
+        vec3 nWorld = normalize(mat3(xform) * nLocal);
+
+        // Orientation: flip the interpolated normal only when the ray hits the
+        // triangle's BACK side (its winding-facing side is away from us). The
+        // ray query reports that per triangle, so the decision is constant over
+        // the whole triangle. Comparing the interpolated (smooth) normal against
+        // the view direction instead would change the sign in the middle of a
+        // large smoothed surface, and the flip showed up there as a hard
+        // camera-dependent dark band.
+        vec3 n = nWorld;
+        if (!rayQueryGetIntersectionFrontFaceEXT(rq, true)) n = -n;
+
+        float hitT = rayQueryGetIntersectionTEXT(rq, true);
+
+        int matIdx = int(modelInfo[model].w) + int(triMats[modelInfo[model].z + localTri]);
+        Material mat = mats[matIdx];
+        vec2 uv = triUV(model, localTri, bary);
+
+        vec3 albedo;
+        float combinedAlpha;
+        if (isBlend(mat))
+        {
+            // Blend material: composite the collapsed coplanar overlay over the
+            // base layer ("over" operator, premultiplied).
+            Layer base = sampleLayer(mat, 0, uv);
+            Layer over = sampleLayer(mat, 1, uv);
+            float a0 = over.alpha;
+            combinedAlpha = a0 + base.alpha * (1.0f - a0);
+            vec3 premul = over.albedo * a0 + base.albedo * (base.alpha * (1.0f - a0));
+            albedo = (combinedAlpha > 1e-6f) ? (premul / combinedAlpha) : premul;
+        }
+        else
+        {
+            Layer base = sampleLayer(mat, 0, uv);
+            albedo = base.albedo;
+            combinedAlpha = base.alpha;
+        }
+
+        if (combinedAlpha < 1e-3f)
+        {
+            tmin = hitT + 1e-4f;
+            continue;
+        }
+
+        vec3 hitPoint = O + D * hitT;
+
+        // Soft shadows: sample the sun's solid angle with a shared spiral,
+        // rotated by a per-sample/per-pixel angle (rotSeed) so higher spp
+        // decorrelates the noise and converges.
+        vec3 visibility = vec3(0.0f);
+        {
+            float rot = rand01(rotSeed) * 6.28318530718f;
+            for (int s = 0; s < shadowSamples; s++)
+            {
+                float su = (float(s) + 0.5f) / float(shadowSamples);
+                float phi = float(s) * 2.399963229728653f + rot;
+                float z = 1.0f - su * (1.0f - cosSun);
+                float r = sqrt(max(0.0f, 1.0f - z * z));
+                vec3 lightPos = toLight * z + lightRight * (r * cos(phi)) + lightUp * (r * sin(phi));
+                vec3 shadowOrigin = hitPoint + n * 1e-1f;
+                visibility += shadowTransmittance(shadowOrigin, lightPos, maxSteps);
+            }
+            visibility /= float(shadowSamples);
+        }
+
+        float ndotl = clamp(dot(n, toLight) + 0.5f, 0.0f, 1.0f);
+        vec3 ambient = u.ambientColor.xyz * (1.0f + 0.5f * nWorld.y);
+        vec3 surfaceColor = albedo * (ambient + u.misc.z * ndotl * visibility * u.sunColor.xyz);
+
+        result += remaining * surfaceColor * combinedAlpha;
+        remaining *= (1.0f - combinedAlpha);
+        if (remaining < 1e-4f) break;
+        tmin = hitT + 1e-4f;
+    }
+
+    return result + remaining * u.bgColor.xyz;
+}
+
+void main()
+{
+    uint x = gl_GlobalInvocationID.x;
+    uint y = gl_GlobalInvocationID.y;
+    if (x >= uint(u.params.x) || y >= uint(u.params.y)) return;
+
+    int spp = max(1, int(u.misc.w));
+    vec3 color = vec3(0.0f);
+
+    for (int s = 0; s < spp; s++)
+    {
+        // Per-sample seed: also jitters the primary ray for anti-aliasing when
+        // spp > 1.
+        uint seed = hashUint(x * 1664525u + y * 1013904223u + uint(s) * 22695477u + 1u);
+        float jx = 0.5f, jy = 0.5f;
+        if (spp > 1)
+        {
+            jx = rand01(seed);
+            jy = rand01(hashUint(seed + 1u));
+        }
+        float ndcX = (float(x) + jx) / float(u.params.x) * 2.0f - 1.0f;
+        float ndcY = 1.0f - (float(y) + jy) / float(u.params.y) * 2.0f;
+        vec3 D = normalize(u.forward.xyz
+            + u.right.xyz * (ndcX * u.halfExtents.x)
+            + u.up.xyz * (ndcY * u.halfExtents.y));
+
+        // Fold the incoming ray direction (angle) into the shadow-rotation seed,
+        // so each sample decorrelates the soft-shadow noise instead of reusing
+        // the same fixed pattern.
+        uint dirBits = floatBitsToUint(D.x) ^ floatBitsToUint(D.y) ^ floatBitsToUint(D.z);
+        uint rotSeed = hashUint(seed ^ dirBits);
+
+        color += traceRay(D, rotSeed);
+    }
+    color /= float(spp);
+
+    vec3 c = pow(max(color, vec3(0.0f)), vec3(1.0f / max(u.misc.y, 1e-3f)));
+    outData[y * uint(u.params.x) + x] = packUnorm4x8(vec4(c, 1.0f));
+}

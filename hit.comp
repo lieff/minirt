@@ -1,0 +1,53 @@
+#version 460
+#extension GL_EXT_ray_query : require
+
+// Batched ray query for CPU picking. Traces `count` rays against the top-level
+// acceleration structure and writes, per ray, the hit instance custom index,
+// the triangle primitive index, and the ray/barycentric parameters to a
+// host-readable buffer. Rays are supplied as 2 vec4 per ray (origin + dir/tmax).
+
+layout(binding = 0, set = 0, std430) buffer Hits {
+    uint hits[];   // 5 uint32 per ray
+};
+
+layout(binding = 1, set = 0) uniform accelerationStructureEXT topLevelAS;
+
+layout(binding = 2, set = 0, std430) readonly buffer Rays {
+    vec4 rays[];   // 2 vec4 per ray: origin (xyz, 0), dir (xyz, tmax)
+};
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+void main()
+{
+    uint i = gl_GlobalInvocationID.x;
+    vec4 o = rays[i * 2u + 0u];
+    vec4 d = rays[i * 2u + 1u];
+
+    rayQueryEXT rq;
+    rayQueryInitializeEXT(rq, topLevelAS, gl_RayFlagsOpaqueEXT, 0xff,
+                          o.xyz, 1e-3f, d.xyz, d.w);
+    while (rayQueryProceedEXT(rq)) {}
+
+    uint base = i * 5u;
+    if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT)
+    {
+        hits[base + 0u] = 0xFFFFFFFFu;
+        hits[base + 1u] = 0xFFFFFFFFu;
+        hits[base + 2u] = 0u;
+        hits[base + 3u] = 0u;
+        hits[base + 4u] = 0u;
+        return;
+    }
+
+    int instanceId  = rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true);
+    int primitiveId = rayQueryGetIntersectionPrimitiveIndexEXT(rq, true);
+    float t  = rayQueryGetIntersectionTEXT(rq, true);
+    vec2 bary = rayQueryGetIntersectionBarycentricsEXT(rq, true);
+
+    hits[base + 0u] = uint(instanceId);
+    hits[base + 1u] = uint(primitiveId);
+    hits[base + 2u] = floatBitsToUint(t);
+    hits[base + 3u] = floatBitsToUint(bary.x);
+    hits[base + 4u] = floatBitsToUint(bary.y);
+}
