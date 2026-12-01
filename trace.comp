@@ -13,7 +13,13 @@
 // into global buffers; `modelInfo[]` holds each model's vertex/index/triangle
 // offsets so a (model, local primitive) pair maps to the global arrays.
 
-layout(binding = 0, set = 0, std430) buffer OutBuffer { uint outData[]; };
+layout(binding = 0, set = 0, std430) buffer OutBuffer { float outLinear[]; };
+// Indirect (bounce) radiance, filtered separately by the denoiser.
+layout(binding = 16, set = 0, std430) buffer OutIndirect { float outIndirect[]; };
+// Primary-hit albedo. The indirect buffer holds irradiance (no albedo), and the
+// resolve pass multiplies this back in after denoising, so the texture stays
+// sharp while the noisy lighting is smoothed.
+layout(binding = 17, set = 0, std430) buffer OutAlbedo { vec4 gAlbedoOut[]; };
 layout(binding = 1, set = 0) uniform accelerationStructureEXT topLevelAS;
 
 layout(binding = 2, set = 0) uniform Params {
@@ -28,6 +34,7 @@ layout(binding = 2, set = 0) uniform Params {
     vec4 ambientColor;
     vec4 misc;          // x = sunSize, y = gamma, z = diffuseStrength, w = spp
     ivec4 params;       // x = width, y = height, z = shadowSamples, w = maxSteps
+    ivec4 features;     // x = indirectBounces, y = triLightCount, z = localLightCount
 } u;
 
 layout(binding = 3, set = 0, std430) readonly buffer Normals { float normals[]; };
@@ -44,6 +51,7 @@ struct Material {
     ivec4 diffuse_tex2;
     vec4  diffuse_color1;
     vec4  diffuse_color2;
+    vec4  emissive;        // rgb = emitted radiance (0 = not a light)
 };
 
 layout(binding = 5, set = 0, std430) readonly buffer Materials { Material mats[]; };
@@ -60,6 +68,36 @@ layout(binding = 10, set = 0, std430) readonly buffer ModelInfo { uvec4 modelInf
 layout(binding = 11, set = 0, std430) readonly buffer InstanceModel { uint instanceModel[]; };
 // instanceCustomIndex -> model-to-world transform (column-major mat4).
 layout(binding = 12, set = 0, std430) readonly buffer InstanceTransform { mat4 instanceTransform[]; };
+
+// Geometry buffer for the denoiser: world-space normal (xyz) and the hit
+// distance (w) of the primary hit. Only the first ray of each pixel writes it;
+// it stays as the background values when the ray escapes. Filters use it to
+// stop smoothing across silhouettes and creases, which is what lets A-Trous run
+// at 1 spp without smearing the image.
+layout(binding = 13, set = 0, std430) buffer Gbuffer { vec4 gbuffer[]; };
+
+// Emissive triangle lights, pre-sorted by energy (radiance * area) on the host,
+// so the most important ones survive the cap.
+// Pick one uniformly, take a uniform point on it, and convert the area pdf to a
+// solid-angle pdf with  sqDist / (area * cosAtLight).
+struct TriLight {
+    vec4 v0;     // xyz = world vertex 0
+    vec4 v1;     // xyz = world vertex 1
+    vec4 v2;     // xyz = world vertex 2
+    vec4 nArea;  // xyz = world normal, w = area
+    vec4 radiance;// rgb = radiance
+};
+layout(binding = 14, set = 0, std430) readonly buffer TriLights { TriLight triLights[]; };
+
+// Local lights (point / spot / directional), one array with a `type` selector so
+// the shader has a single loop over them.
+struct LocalLight {
+    vec4 positionRange;  // xyz = world position, w = range (0 = unbounded)
+    vec4 directionCos;   // xyz = direction (spot / directional), w = cosOuter
+    vec4 colorIntensity; // rgb = colour * intensity
+    vec4 params;         // x = type (0 point, 1 spot, 2 directional), y = cosInner
+};
+layout(binding = 15, set = 0, std430) readonly buffer LocalLights { LocalLight localLights[]; };
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -137,14 +175,14 @@ Layer sampleLayer(Material m, int layer, vec2 uv)
 
 // Shadow ray transmittance: the tinted light reaching past a surface chain.
 // (1,1,1) = lit, (0,0,0) = occluded, tinted = passed through a blended surface.
-vec3 shadowTransmittance(vec3 O, vec3 D, int maxSteps)
+vec3 shadowTransmittanceT(vec3 O, vec3 D, float tmax, int maxSteps)
 {
     vec3 T = vec3(1.0f);
     float tmin = 1e-4f;
     for (int step = 0; step < maxSteps; step++)
     {
         rayQueryEXT rq;
-        rayQueryInitializeEXT(rq, topLevelAS, gl_RayFlagsOpaqueEXT, 0xff, O, tmin, D, 1e30f);
+        rayQueryInitializeEXT(rq, topLevelAS, gl_RayFlagsOpaqueEXT, 0xff, O, tmin, D, tmax);
         while (rayQueryProceedEXT(rq)) {}
         if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionNoneEXT) return T;
 
@@ -202,11 +240,64 @@ vec3 shadowTransmittance(vec3 O, vec3 D, int maxSteps)
     return vec3(0.0f);
 }
 
-// Traces one primary ray and returns its linear color (no gamma). rotSeed is
+// Sun shadows: unbounded reach (the sun is effectively at infinity).
+vec3 shadowTransmittance(vec3 O, vec3 D, int maxSteps)
+{
+    return shadowTransmittanceT(O, D, 1e30f, maxSteps);
+}
+
+// Next-event estimation over the emissive triangle list. Returns the light
+// arriving at `hitPoint` from one uniformly picked tri-light, already divided
+// by its pdf (both the pick probability and the area->solid-angle Jacobian).
+// `rnd` picks the light and the point on it; the caller supplies the shadow ray.
+// `outDir` / `outDist` hand back the direction and distance to the sampled point
+// so the caller does not have to re-derive them for the shadow ray.
+vec3 triLightSample(vec3 hitPoint, vec3 n, int count, float r0, float r1, float r2,
+                    out vec3 outDir, out float outDist)
+{
+    outDir = vec3(0.0f, 0.0f, 1.0f);
+    outDist = 1e30f;
+
+    int idx = min(int(r0 * float(count)), count - 1);
+    TriLight L = triLights[idx];
+
+    // Uniform point on the triangle (sqrt warp keeps it area-uniform).
+    float su = sqrt(r1);
+    vec3 P = L.v0.xyz * (1.0f - su) + L.v1.xyz * (su * (1.0f - r2)) + L.v2.xyz * (su * r2);
+
+    vec3 toLight = P - hitPoint;
+    float sqDist = dot(toLight, toLight);
+    if (sqDist < 1e-6f) return vec3(0.0f);
+    outDist = sqrt(sqDist);
+    toLight *= inversesqrt(sqDist);
+    outDir = toLight;
+
+    float ndotl = dot(n, toLight);
+    if (ndotl <= 0.0f) return vec3(0.0f);
+    // The light only emits from its front side.
+    float lnl = dot(-L.nArea.xyz, toLight);
+    if (lnl <= 0.0f || L.nArea.w <= 1e-12f) return vec3(0.0f);
+
+    // Area pdf -> solid angle, then include the uniform pick probability.
+    float pdf = (sqDist / (L.nArea.w * lnl)) * float(count);
+    return L.radiance.rgb * (ndotl / pdf);
+}
+
 // the shadow-ray rotation seed; varying it per sample decorrelates the soft
 // shadow noise so higher spp converges.
-vec3 traceRay(vec3 D, uint rotSeed)
+// `gNormal` / `gDepth` receive the primary hit's world normal and distance for
+// the denoiser (unchanged for rays that escape, so the buffer reads as
+// background there).
+//
+// `indirect` receives only the light gathered by bounce rays. Splitting it out
+// lets the denoiser treat the two signals differently: direct lighting is
+// already low-noise (it is one shadow ray) and carries the crisp detail, while
+// indirect is 1-spp by nature and needs a wide filter. Filtering them together
+// would either leave indirect noisy or smear the direct term.
+vec3 traceRay(vec3 D, uint rotSeed, out vec3 gNormal, out float gDepth, out vec3 indirect, out vec3 gAlbedo)
 {
+    indirect = vec3(0.0f);
+    gAlbedo = vec3(0.0f);
     vec3 O = u.eye.xyz;
 
     vec3 toLight = normalize(-u.lightDir.xyz);
@@ -222,6 +313,7 @@ vec3 traceRay(vec3 D, uint rotSeed)
     vec3 result = vec3(0.0f);
     float remaining = 1.0f;
     float tmin = 1e-3f;
+    bool wroteG = false;
 
     for (int step = 0; step < maxSteps; step++)
     {
@@ -256,6 +348,16 @@ vec3 traceRay(vec3 D, uint rotSeed)
 
         float hitT = rayQueryGetIntersectionTEXT(rq, true);
 
+        // First primary hit decides the pixel's geometry (normal + depth) and its
+        // albedo; the albedo is captured further down once the material has been
+        // sampled.
+        const bool isFirstHit = !wroteG;
+        if (isFirstHit)
+        {
+            gNormal = n;
+            gDepth = hitT;
+        }
+
         int matIdx = int(modelInfo[model].w) + int(triMats[modelInfo[model].z + localTri]);
         Material mat = mats[matIdx];
         vec2 uv = triUV(model, localTri, bary);
@@ -288,6 +390,14 @@ vec3 traceRay(vec3 D, uint rotSeed)
 
         vec3 hitPoint = O + D * hitT;
 
+        // Primary-hit albedo for the resolve pass to re-apply after denoising
+        // the (albedo-free) indirect irradiance.
+        if (isFirstHit)
+        {
+            gAlbedo = albedo;
+            wroteG = true;
+        }
+
         // Soft shadows: sample the sun's solid angle with a shared spiral,
         // rotated by a per-sample/per-pixel angle (rotSeed) so higher spp
         // decorrelates the noise and converges.
@@ -311,6 +421,253 @@ vec3 traceRay(vec3 D, uint rotSeed)
         vec3 ambient = u.ambientColor.xyz * (1.0f + 0.5f * nWorld.y);
         vec3 surfaceColor = albedo * (ambient + u.misc.z * ndotl * visibility * u.sunColor.xyz);
 
+        // Next-event estimation over the emissive triangle list (off by default:
+        // triLightCount = 0 keeps this branch and its ray cost out of the loop).
+        int triLightCount = u.features.y;
+        if (triLightCount > 0 && combinedAlpha > 0.99f)
+        {
+            uint lseed = hashUint(rotSeed ^ 0x27d4eb2fu);
+            float r0 = rand01(lseed);
+            float r1 = rand01(hashUint(lseed + 1u));
+            float r2 = rand01(hashUint(lseed + 2u));
+            vec3 lightDir;
+            float lightDist;
+            vec3 Li = triLightSample(hitPoint, n, triLightCount, r0, r1, r2, lightDir, lightDist);
+            if (Li.r + Li.g + Li.b > 0.0f)
+            {
+                vec3 shadowOrigin = hitPoint + n * 1e-1f;
+                // Stop just short of the light: the sample point lies ON the
+                // emitter, so an unbounded shadow ray would always hit the
+                // emitter itself and every light would shadow its own output.
+                float tmax = max(lightDist * 0.999f, 1e-4f);
+                vec3 vis = shadowTransmittanceT(shadowOrigin, lightDir, tmax, maxSteps);
+                surfaceColor += albedo * Li * vis;
+            }
+        }
+
+        // Local lights (point / spot / directional). Off when the count is 0, so
+        // the default configuration pays nothing for this loop.
+        int localCount = u.features.z;
+        if (localCount > 0 && combinedAlpha > 0.99f)
+        {
+            for (int li = 0; li < localCount; li++)
+            {
+                LocalLight L = localLights[li];
+                int type = int(L.params.x);
+                vec3 toL;
+                float dist;
+                if (type == 2)
+                {
+                    // Directional: the light is at infinity, `directionCos.xyz`
+                    // is the direction the light travels in.
+                    toL = -normalize(L.directionCos.xyz);
+                    dist = 1e30f;
+                }
+                else
+                {
+                    toL = L.positionRange.xyz - hitPoint;
+                    dist = length(toL);
+                    if (dist < 1e-4f) continue;
+                    toL /= dist;
+                    // `range` > 0 bounds the falloff with a smooth window so the
+                    // light does not pop out at a hard radius.
+                    float range = L.positionRange.w;
+                    if (range > 0.0f && dist > range) continue;
+                    float win = 1.0f;
+                    if (range > 0.0f)
+                    {
+                        float t = dist / range;
+                        win = clamp(1.0f - t * t * t * t, 0.0f, 1.0f);
+                        win *= win;
+                    }
+                    // Inverse-square with the window. No 1/pi: like the tri-light
+                    // NEE above, the lobe is left unnormalised so both light kinds
+                    // share one convention and `colorIntensity` is whatever
+                    // radiance the host wants the source to emit.
+                    L.colorIntensity.rgb *= win / max(dist * dist, 1e-6f);
+                }
+
+                float ndl = dot(n, toL);
+                if (ndl <= 0.0f) continue;
+
+                if (type == 1)
+                {
+                    // Spot: smooth falloff between the inner and outer cones.
+                    float cd = dot(normalize(L.directionCos.xyz), -toL);
+                    float cosOuter = L.directionCos.w;
+                    float cosInner = L.params.y;
+                    float spot = clamp((cd - cosOuter) / max(cosInner - cosOuter, 1e-4f), 0.0f, 1.0f);
+                    if (spot <= 0.0f) continue;
+                    spot *= spot;
+                    L.colorIntensity.rgb *= spot;
+                }
+
+                vec3 shadowOrigin = hitPoint + n * 1e-1f;
+                vec3 vis = (type == 2)
+                    ? shadowTransmittance(shadowOrigin, toL, maxSteps)
+                    : shadowTransmittanceT(shadowOrigin, toL, max(dist * 0.999f, 1e-4f), maxSteps);
+                if (vis.r + vis.g + vis.b <= 0.0f) continue;
+
+                surfaceColor += albedo * L.colorIntensity.rgb * ndl * vis;
+            }
+        }
+
+        // Emissive surfaces add their own radiance (this is what makes them look
+        // like lights; the NEE above is what makes them illuminate the scene).
+        surfaceColor += mat.emissive.rgb;
+
+        // Optional indirect diffuse: gather light arriving from elsewhere in the
+        // scene with cosine-distributed bounce rays. Off by default (bounces = 0)
+        // so the direct path above is untouched, which is what keeps the default
+        // configuration as fast as it was.
+        int bounces = u.features.x;
+        if (bounces > 0 && combinedAlpha > 0.99f)
+        {
+            uint seed = rotSeed;
+            // Irradiance, not radiance: start from 1.0 and let the primary
+            // surface's albedo be applied at composite time. This is the
+            // demodulation step - it lets the denoiser average a smooth signal
+            // (the incoming light) and keep the texture crisp instead of
+            // blurring texels together with the noise.
+            vec3 throughput = vec3(1.0f);
+            vec3 origin = hitPoint + n * 1e-1f;
+            vec3 dir = n;
+            for (int b = 0; b < bounces; b++)
+            {
+                seed = hashUint(seed + 0x9e3779b9u);
+                // Cosine-weighted hemisphere sample around `dir`.
+                float r0 = rand01(seed);
+                float r1 = rand01(hashUint(seed + 1u));
+                float rr = sqrt(r0);
+                float phi = 6.28318530718f * r1;
+                vec3 tangent = abs(dir.y) < 0.99f ? normalize(cross(dir, vec3(0,1,0)))
+                                                  : normalize(cross(dir, vec3(1,0,0)));
+                vec3 bitangent = cross(dir, tangent);
+                vec3 bounceDir = normalize(tangent * (rr * cos(phi)) +
+                                           bitangent * (rr * sin(phi)) +
+                                           dir * sqrt(max(0.0f, 1.0f - r0)));
+
+                // Trace the bounce ray and light what it hits.
+                rayQueryEXT bq;
+                rayQueryInitializeEXT(bq, topLevelAS, gl_RayFlagsOpaqueEXT, 0xff,
+                                      origin, 1e-3f, bounceDir, 1e30f);
+                while (rayQueryProceedEXT(bq)) {}
+                if (rayQueryGetIntersectionTypeEXT(bq, true) == gl_RayQueryCommittedIntersectionNoneEXT)
+                {
+                    // Escaped: pick up the background.
+                    indirect += remaining * combinedAlpha * throughput * u.bgColor.xyz;
+                    break;
+                }
+
+                float bt = rayQueryGetIntersectionTEXT(bq, true);
+                uint bTri = rayQueryGetIntersectionPrimitiveIndexEXT(bq, true);
+                vec2 bBary = rayQueryGetIntersectionBarycentricsEXT(bq, true);
+                int bInst = rayQueryGetIntersectionInstanceCustomIndexEXT(bq, true);
+                uint bModel = instanceModel[bInst];
+                mat4 bXform = instanceTransform[bInst];
+
+                vec3 bN = normalize(mat3(bXform) * normalize(triNormalLocal(bModel, bTri, bBary)));
+                if (!rayQueryGetIntersectionFrontFaceEXT(bq, true)) bN = -bN;
+
+                int bMat = int(modelInfo[bModel].w) + int(triMats[modelInfo[bModel].z + bTri]);
+                Material bM = mats[bMat];
+                Layer bBase = sampleLayer(bM, 0, triUV(bModel, bTri, bBary));
+                if (bBase.alpha < 0.99f) break;   // stop at anything non-opaque
+
+                vec3 bHit = origin + bounceDir * bt;
+                float bMisc = u.misc.z;
+                // Keep the tinted (coloured) shadow: taking only .r of the
+                // transmittance would lose the tint carried through blended
+                // surfaces, which is exactly what makes glass/stained colours
+                // show up in indirect light too.
+                vec3 bVis = vec3(0.0f);
+                {
+                    vec3 bOrigin = bHit + bN * 1e-1f;
+                    bVis = shadowTransmittance(bOrigin, toLight, maxSteps);
+                }
+                float bndl = clamp(dot(bN, toLight) + 0.5f, 0.0f, 1.0f);
+                // Light leaving the bounce hit towards us, i.e. exactly the direct
+                // term the primary hit would have had. `throughput` already holds
+                // this surface's albedo (the cosine-weighted pdf cancels it), so the
+                // bounce's own albedo is the only extra factor.
+                vec3 bDirect = u.ambientColor.xyz * (1.0f + 0.5f * bN.y)
+                             + bMisc * bndl * bVis * u.sunColor.xyz;
+
+                // Emissive triangles and local lights contribute to the bounce just
+                // like they do at the primary hit; without this a scene lit only by
+                // emissive/local sources would show almost no global illumination.
+                if (u.features.y > 0)
+                {
+                    uint bseed = hashUint(seed ^ 0x6b43a9b5u);
+                    vec3 bLdir; float bLdist;
+                    vec3 bLi = triLightSample(bHit, bN, u.features.y,
+                                              rand01(bseed),
+                                              rand01(hashUint(bseed + 1u)),
+                                              rand01(hashUint(bseed + 2u)),
+                                              bLdir, bLdist);
+                    if (bLi.r + bLi.g + bLi.b > 0.0f)
+                    {
+                        vec3 bOrigin = bHit + bN * 1e-1f;
+                        vec3 bT = shadowTransmittanceT(bOrigin, bLdir,
+                                                       max(bLdist * 0.999f, 1e-4f), maxSteps);
+                        bDirect += bLi * bT;
+                    }
+                }
+                if (u.features.z > 0)
+                {
+                    for (int lli = 0; lli < u.features.z; lli++)
+                    {
+                        LocalLight LL = localLights[lli];
+                        int ltype = int(LL.params.x);
+                        vec3 lto; float ldist;
+                        if (ltype == 2) { lto = -normalize(LL.directionCos.xyz); ldist = 1e30f; }
+                        else
+                        {
+                            lto = LL.positionRange.xyz - bHit;
+                            ldist = length(lto);
+                            if (ldist < 1e-4f) continue;
+                            lto /= ldist;
+                            float lrange = LL.positionRange.w;
+                            if (lrange > 0.0f && ldist > lrange) continue;
+                            float lwin = 1.0f;
+                            if (lrange > 0.0f)
+                            {
+                                float lt = ldist / lrange;
+                                lwin = clamp(1.0f - lt * lt * lt * lt, 0.0f, 1.0f);
+                                lwin *= lwin;
+                            }
+                            LL.colorIntensity.rgb *= lwin / max(ldist * ldist, 1e-6f);
+                        }
+                        float lndl = dot(bN, lto);
+                        if (lndl <= 0.0f) continue;
+                        if (ltype == 1)
+                        {
+                            float lcd = dot(normalize(LL.directionCos.xyz), -lto);
+                            float louter = LL.directionCos.w, linner = LL.params.y;
+                            float lspot = clamp((lcd - louter) / max(linner - louter, 1e-4f), 0.0f, 1.0f);
+                            if (lspot <= 0.0f) continue;
+                            LL.colorIntensity.rgb *= lspot * lspot;
+                        }
+                        vec3 lOrigin = bHit + bN * 1e-1f;
+                        vec3 lvis = (ltype == 2)
+                            ? shadowTransmittance(lOrigin, lto, maxSteps)
+                            : shadowTransmittanceT(lOrigin, lto, max(ldist * 0.999f, 1e-4f), maxSteps);
+                        bDirect += LL.colorIntensity.rgb * lndl * lvis;
+                    }
+                }
+
+                indirect += remaining * combinedAlpha * throughput * bBase.albedo * bDirect;
+
+                throughput *= bBase.albedo;
+                // No extra attenuation: a single cosine-weighted bounce already
+                // carries the 1/pi and the pdf, so weighting it down again would
+                // just hide the effect.
+                origin = bHit + bN * 1e-1f;
+                dir = bN;
+                seed = hashUint(seed + 0x85ebca6bu);
+            }
+        }
+
         result += remaining * surfaceColor * combinedAlpha;
         remaining *= (1.0f - combinedAlpha);
         if (remaining < 1e-4f) break;
@@ -320,6 +677,9 @@ vec3 traceRay(vec3 D, uint rotSeed)
     return result + remaining * u.bgColor.xyz;
 }
 
+/** Writes the linear (pre-tonemap) radiance. A separate resolve.comp turns this
+    into display values, so denoising (which must run on linear HDR) becomes
+    possible without touching the ray tracing pass. */
 void main()
 {
     uint x = gl_GlobalInvocationID.x;
@@ -328,6 +688,10 @@ void main()
 
     int spp = max(1, int(u.misc.w));
     vec3 color = vec3(0.0f);
+    vec3 indirectSum = vec3(0.0f);
+    vec3 gNormal = vec3(0.0f, 0.0f, 1.0f);
+    float gDepth = 0.0f;
+    vec3 gAlbedo = vec3(0.0f);
 
     for (int s = 0; s < spp; s++)
     {
@@ -352,10 +716,42 @@ void main()
         uint dirBits = floatBitsToUint(D.x) ^ floatBitsToUint(D.y) ^ floatBitsToUint(D.z);
         uint rotSeed = hashUint(seed ^ dirBits);
 
-        color += traceRay(D, rotSeed);
+        vec3 ind = vec3(0.0f);
+        vec3 alb = vec3(0.0f);
+        color += traceRay(D, rotSeed, gNormal, gDepth, ind, alb);
+        indirectSum += ind;
+        if (s == 0) gAlbedo = alb;
     }
     color /= float(spp);
+    indirectSum /= float(spp);
 
-    vec3 c = pow(max(color, vec3(0.0f)), vec3(1.0f / max(u.misc.y, 1e-3f)));
-    outData[y * uint(u.params.x) + x] = packUnorm4x8(vec4(c, 1.0f));
+    // Geometry buffer: normal + primary hit distance, background stays depth 0.
+    gbuffer[y * uint(u.params.x) + x] = vec4(gNormal, gDepth);
+    // Albedo of the primary hit, used by the resolve pass to re-apply the
+    // surface colour that the denoiser was not allowed to filter.
+    gAlbedoOut[y * uint(u.params.x) + x] = vec4(gAlbedo, 1.0f);
+
+    // Linear radiance only: gamma and the 8-bit pack happen in resolve.comp.
+    // (This also writes alpha = 1 so the resolve pass can treat the buffer as
+    // an opaque HDR target.)
+    // The indirect term is written to its own buffer so the denoiser can filter
+    // it much harder than the direct term, which is what keeps detail crisp.
+    uint base = (y * uint(u.params.x) + x) * 4u;
+    // Split for the denoiser: `color` already holds ONLY the direct term (the
+    // bounce-gathered light goes into `indirect`, never into `result`), so it is
+    // written as-is. Subtracting indirectSum here - as an earlier version did -
+    // removed light that was never added and produced negative radiance, which
+    // the tonemap then crushed to black.
+    vec3 direct = color;
+    outLinear[base + 0u] = direct.r;
+    outLinear[base + 1u] = direct.g;
+    outLinear[base + 2u] = direct.b;
+    // Alpha is unused by resolve.comp, but keep it 1 so the buffer reads as an
+    // opaque HDR target, matching the contract documented above.
+    outLinear[base + 3u] = 1.0f;
+
+    outIndirect[base + 0u] = indirectSum.r;
+    outIndirect[base + 1u] = indirectSum.g;
+    outIndirect[base + 2u] = indirectSum.b;
+    outIndirect[base + 3u] = 1.0f;
 }

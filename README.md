@@ -7,6 +7,7 @@ structure (per-model BLAS + a TLAS of instances) using an embedded compute
 shader, and supports both an offscreen readback path and a native present path.
 
 ![](screenshot.jpg)
+![](screenshot_indirect.jpg)
 
 ## Requirements
 
@@ -121,4 +122,6 @@ MIT or public domain (Unlicense) — choose whichever you prefer. See
 * https://www.intel.com/content/www/us/en/developer/topic-technology/graphics-research/samples.html
 * https://github.com/jbikker/lighthouse2
 * https://github.com/jbikker/tinybvh
-
+* https://github.com/Sirtsu55/Vulray
+* https://github.com/nvpro-samples/vk_mini_path_tracer
+* https://github.com/jacquespillet/SVGF

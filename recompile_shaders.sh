@@ -1,9 +1,10 @@
 #!/usr/bin/env sh
 # Regenerate the embedded compute shader byte arrays inside minirt.h.
 #
-# Compiles trace.comp and hit.comp to SPIR-V with glslangValidator, converts
-# them to C byte arrays, and splices those arrays into minirt.h between the
-# "BEGIN_SHADER <name>.comp" / "END_SHADER <name>.comp" markers.
+# Compiles trace.comp, hit.comp and resolve.comp to SPIR-V with
+# glslangValidator, converts them to C byte arrays, and splices those arrays
+# into minirt.h between the "BEGIN_SHADER <name>.comp" / "END_SHADER <name>.comp"
+# markers.
 #
 # Usage: ./recompile_shaders.sh
 #
@@ -24,8 +25,19 @@ if ! command -v python3 >/dev/null 2>&1; then
 fi
 
 # 1. Compile the GLSL sources to SPIR-V.
-glslangValidator -V --target-env vulkan1.2 -o trace.spv trace.comp
-glslangValidator -V --target-env vulkan1.2 -o hit.spv hit.comp
+for shader in trace hit resolve denoise; do
+    rm -f "$shader.spv"
+    if ! glslangValidator -V --target-env vulkan1.2 -o "$shader.spv" "$shader.comp"; then
+        echo "error: $shader.comp failed to compile; minirt.h left untouched" >&2
+        rm -f *.spv
+        exit 1
+    fi
+    if [ ! -s "$shader.spv" ]; then
+        echo "error: $shader.comp produced no SPIR-V; minirt.h left untouched" >&2
+        rm -f *.spv
+        exit 1
+    fi
+done
 
 # 2. Generate the C byte arrays and splice them into minirt.h between the
 #    BEGIN_SHADER / END_SHADER markers.
@@ -45,11 +57,13 @@ def array_text(name, spv_path):
 with open('minirt.h', 'r') as f:
     text = f.read()
 
-for name in ('trace', 'hit'):
+for name in ('trace', 'hit', 'resolve', 'denoise'):
     arr = array_text(name, name + '.spv')
     begin = '/* BEGIN_SHADER %s.comp */' % name
     end = '/* END_SHADER %s.comp */' % name
-    pattern = re.compile(re.escape(begin) + r'\n.*?\n' + re.escape(end), re.DOTALL)
+    # Match whatever is between the markers, including the empty body a freshly
+    # added shader has (its array declaration with no bytes, or nothing at all).
+    pattern = re.compile(re.escape(begin) + r'.*?' + re.escape(end), re.DOTALL)
     replacement = begin + '\n' + arr + '\n' + end
     text, n = pattern.subn(replacement, text, count=1)
     if n != 1:
@@ -59,8 +73,8 @@ for name in ('trace', 'hit'):
 with open('minirt.h', 'w') as f:
     f.write(text)
 
-print('updated minirt.h (trace + hit embedded)')
+print('updated minirt.h (trace + hit + resolve + denoise embedded)')
 PY
 
 # 3. Clean up intermediate SPIR-V files.
-rm -f trace.spv hit.spv
+rm -f trace.spv hit.spv resolve.spv denoise.spv

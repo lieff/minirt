@@ -1,0 +1,131 @@
+#version 460
+
+// Edge-aware A-Trous denoiser for the linear HDR buffers that trace.comp leaves
+// behind.
+//
+// The trace pass now splits its output into a direct and an indirect buffer, and
+// the two need different treatment:
+//
+//   direct   - one shadow ray per light, so already low noise. It also carries
+//              the crisp detail (contact shadows, textured normals), so it gets
+//              at most a token pass. Over-filtering here is exactly what makes
+//              denoised images look "soapy".
+//   indirect - 1 spp by construction (bounce rays), genuinely noisy, and its
+//              content is low frequency, so a wide kernel costs almost no
+//              visible detail.
+//
+// Aggressive temporal + spatial filtering for indirect/reflections, near-passthrough for direct.
+//
+// One dispatch is one A-Trous iteration: a 5x5 B3-spline kernel whose taps are
+// spread by `stepSize` pixels, each weighted by how similar the neighbour's
+// geometry is. The host pins `stepSize` to 1: with an edge-aware weight, wider
+// steps sample the neighbourhood too sparsely and amplify low-frequency
+// blockiness instead of removing noise (measured). Repeated passes therefore
+// act as a repeated local 5x5 blur, and `strength` widens the colour tolerance
+// that governs how much is accepted.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = 0, set = 0, std430) readonly buffer InColor { float inColor[]; };
+layout(binding = 1, set = 0, std430) writeonly buffer OutColor { float outColor[]; };
+layout(binding = 2, set = 0, std430) readonly buffer InGbuf { vec4 gbuf[]; };
+
+layout(binding = 3, set = 0) uniform DenoiseParams {
+    ivec4 size;       // x = width, y = height, z = stepSize, w = 1 when filtering indirect
+    vec4  tuning;     // x = normalPower, y = depthPower, z = colorPower, w = phiScale
+} d;
+
+// 5x5 B3-spline taps (the standard A-Trous kernel).
+const float KERNEL[5] = float[](1.0f / 16.0f, 1.0f / 4.0f, 3.0f / 8.0f,
+                                1.0f / 4.0f, 1.0f / 16.0f);
+
+void main()
+{
+    uvec2 p = gl_GlobalInvocationID.xy;
+    int w = d.size.x, h = d.size.y;
+    if (p.x >= uint(w) || p.y >= uint(h)) return;
+
+    int idx = int(p.y) * w + int(p.x);
+    vec4 center = gbuf[idx];
+    vec3 centerColor = vec3(inColor[idx * 4 + 0], inColor[idx * 4 + 1], inColor[idx * 4 + 2]);
+
+    // Background pixels have depth 0: copy them through untouched so the filter
+    // cannot bleed the scene into the sky (or the reverse).
+    if (center.w <= 0.0f)
+    {
+        outColor[idx * 4 + 0] = centerColor.r;
+        outColor[idx * 4 + 1] = centerColor.g;
+        outColor[idx * 4 + 2] = centerColor.b;
+        outColor[idx * 4 + 3] = 1.0f;
+        return;
+    }
+
+    vec3 sum = vec3(0.0f);
+    float wsum = 0.0f;
+    /* `strength` doubles as the radius multiplier: it is the user's "strength"
+       knob, so it has to change how much the filter actually mixes. Scaling
+       only the edge weights barely moved the result, because the geometry terms
+       dominate and the colour term was already very loose for indirect. */
+    float strength = max(d.tuning.w, 0.05f);
+    /* The host pins the step to 1 (see denoise.comp's header): widening it turns
+       the 5x5 kernel into a sparse sample of distant pixels, which amplifies
+       low-frequency blockiness instead of removing noise. `strength` instead
+       relaxes the edge-stopping powers, so a stronger setting averages across
+       slightly more gradient - a real, monotonic effect on how much gets
+       smoothed. */
+    int step = d.size.z;
+
+    /* Edge stopping scales with the step so that any host-side widening of the
+       kernel stays conservative. With the step pinned to 1 this is a no-op, but
+       it keeps the geometry terms correct if the step is ever raised again. */
+    float stepScale = float(max(step, 1));
+    float normalPower = d.tuning.x * stepScale / strength;
+    float depthPower = d.tuning.y * stepScale / strength;
+
+    /* Colour tolerance scales inversely with strength, over two orders of
+       magnitude, so the slider has a real range instead of a barely visible
+       wobble around 1.0. Indirect stays looser than direct (its content is low
+       frequency), and the direct pass uses a much tighter tolerance on the host
+       so it does not smear contact shadows. */
+    float basePower = (d.size.w != 0) ? d.tuning.z * 0.25f : d.tuning.z;
+    float colorPower = basePower / (strength * strength);
+
+    for (int dy = -2; dy <= 2; dy++)
+    {
+        for (int dx = -2; dx <= 2; dx++)
+        {
+            int sx = clamp(int(p.x) + dx * step, 0, w - 1);
+            int sy = clamp(int(p.y) + dy * step, 0, h - 1);
+            int sidx = sy * w + sx;
+            vec4 s = gbuf[sidx];
+
+            // Different surface (silhouette): never average across it.
+            if (s.w <= 0.0f) continue;
+
+            float kernel = KERNEL[dx + 2] * KERNEL[dy + 2];
+
+            // Normal term: a big angle difference means a different plane.
+            float ndl = clamp(dot(center.xyz, s.xyz), 0.0f, 1.0f);
+            float wNormal = pow(ndl, normalPower);
+
+            // Depth term: a large relative difference means a different object.
+            float lin = abs(center.w - s.w) / max(center.w, 1e-4f);
+            float wDepth = exp(-lin * depthPower);
+
+            // Colour term: keeps genuinely different radiance apart.
+            vec3 sc = vec3(inColor[sidx * 4 + 0], inColor[sidx * 4 + 1], inColor[sidx * 4 + 2]);
+            float dl = dot(sc - centerColor, sc - centerColor);
+            float wColor = exp(-dl * colorPower);
+
+            float weight = kernel * wNormal * wDepth * wColor;
+            sum += sc * weight;
+            wsum += weight;
+        }
+    }
+
+    vec3 outv = (wsum > 1e-8f) ? (sum / wsum) : centerColor;
+    outColor[idx * 4 + 0] = outv.r;
+    outColor[idx * 4 + 1] = outv.g;
+    outColor[idx * 4 + 2] = outv.b;
+    outColor[idx * 4 + 3] = 1.0f;
+}

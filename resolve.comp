@@ -1,0 +1,51 @@
+#version 460
+
+// Resolve pass: turns the linear HDR radiance that trace.comp leaves in its
+// output buffer into display values.
+//
+// The split exists so that everything between the two passes (denoising,
+// temporal accumulation, any effect that needs real HDR and a stable signal)
+// operates on linear values. Packing to RGBA8 inside the trace pass, as the
+// renderer used to do, made that impossible: gamma-encoded 8-bit data cannot be
+// filtered without visible banding.
+//
+// With no effects enabled this pass is exactly the tonemap the trace shader used
+// to apply inline, so the final image is unchanged.
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = 0, set = 0, std430) readonly buffer InLinear { float inLinear[]; };
+layout(binding = 1, set = 0, std430) buffer OutBuffer { uint outData[]; };
+
+layout(binding = 2, set = 0) uniform ResolveParams {
+    ivec4 size;      // x = width, y = height, z = indirectBufferValid
+    vec4  exposure;  // x = gamma
+} r;
+
+// Indirect radiance (already denoised if denoising was on). Bound to the same
+// address as the direct buffer when there is no indirect channel, so the add is
+// harmless; `size.z` says whether it is real.
+layout(binding = 3, set = 0, std430) readonly buffer InIndirect { float inIndirect[]; };
+
+// Albedo of the primary hit. The indirect buffer carries irradiance (already
+// denoised, with the texture kept out of the filter), so it is multiplied back
+// here - this is what keeps brick/stone detail crisp while the lighting is
+// smoothed.
+layout(binding = 4, set = 0, std430) readonly buffer InAlbedo { vec4 inAlbedo[]; };
+
+void main()
+{
+    uvec2 p = gl_GlobalInvocationID.xy;
+    if (p.x >= uint(r.size.x) || p.y >= uint(r.size.y)) return;
+
+    uint idx = p.y * uint(r.size.x) + p.x;
+    vec3 c = vec3(inLinear[idx * 4u + 0u], inLinear[idx * 4u + 1u], inLinear[idx * 4u + 2u]);
+    if (r.size.z != 0)
+    {
+        vec3 irradiance = vec3(inIndirect[idx * 4u + 0u], inIndirect[idx * 4u + 1u], inIndirect[idx * 4u + 2u]);
+        c += irradiance * inAlbedo[idx].xyz;   // demodulated: re-apply the texture
+    }
+
+    vec3 d = pow(max(c, vec3(0.0f)), vec3(1.0f / max(r.exposure.x, 1e-3f)));
+    outData[idx] = packUnorm4x8(vec4(d, 1.0f));
+}
